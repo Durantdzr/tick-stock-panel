@@ -31,4 +31,12 @@ services:
       # 复用主机 Codex 登录态；后端只读后复制到单次请求的临时 CODEX_HOME。
       # Windows PowerShell/CMD 下 HOME 常未设置, 可通过 .env 里 CODEX_HOME_HOST 覆盖。
       - ${CODEX_HOME_HOST:-${HOME}/.codex}:/root/.codex:ro
+    # 防假死: 长运行后 uvicorn 线程可能挂起 (连接可建立但不响应), 健康检查
+    # 连续失败即标 unhealthy — NAS 侧 autoheal cron 据此自动重启容器。
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import httpx; httpx.get('http://127.0.0.1:3018/api/health', timeout=8)"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 240s
     restart: unless-stopped
