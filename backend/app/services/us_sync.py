@@ -237,6 +237,8 @@ def sync_us_instruments(repo) -> int:
 
     page = 1
     completed = False
+    interrupted = False  # 循环内任何非末页退出 (异常/限频空页) 都不算完成
+    empty_retries = 0
     try:
         while True:
             if page in done:
@@ -246,7 +248,21 @@ def sync_us_instruments(repo) -> int:
             if page_total:
                 total = page_total
             if not page_rows:
-                break  # 翻到末页
+                # total 已达 (或无 total) 的空页才是真末页; total 未达却空页是
+                # 限频空响应 — 退避重拉, 连续空则按中断处理 (不计 completed,
+                # 保留断点续传缓存), 否则会把部分目录当全量落盘 (维表缩水)。
+                if not total or len(done) * 100 >= total:
+                    break
+                empty_retries += 1
+                if empty_retries < 3:
+                    time.sleep(5.0 * empty_retries)
+                    continue
+                logger.warning(
+                    "美股目录第 %d 页连续空响应且总数未达 (%d/%s), 按中断处理",
+                    page, len(done) * 100, total)
+                interrupted = True
+                break
+            empty_retries = 0
             rows.extend(page_rows)
             done.append(page)
             part = cache_dir / f"page_{page:03d}.parquet"
@@ -260,7 +276,7 @@ def sync_us_instruments(repo) -> int:
             time.sleep(1.0)  # 限频保护
             if total and len(done) * 100 >= total:
                 break
-        completed = True
+        completed = not interrupted
     except ProviderRequestError as e:
         # 部分网络环境屏蔽 push2 目录域名 (K线端点 push2his 不受影响):
         # 中途失败走 fail-open, 沿用既有维表继续 K 线同步。

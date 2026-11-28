@@ -629,3 +629,73 @@ def test_us_sync_interrupted_pull_keeps_stale_instruments(tmp_path, monkeypatch)
     result = us_sync.run_us_sync(repo)
     # 整体失败留痕, 但既有维表文件不被部分数据覆盖
     assert result["ok"] is False
+
+
+def _inst_rows(symbols: list[str]) -> list[dict]:
+    return [
+        {"symbol": s, "name": "x", "code": s, "exchange": "NASDAQ",
+         "asset_type": "us", "source": "fake"}
+        for s in symbols
+    ]
+
+
+def _seed_full_instruments(repo) -> None:
+    repo.save_us_instruments(pl.DataFrame(_inst_rows([f"S{i:04d}" for i in range(13352)])))
+
+
+def test_us_sync_instruments_empty_page_before_total_keeps_stale(tmp_path, monkeypatch):
+    """total 未达却拿到空页 (限频空响应) → 重试后仍空按中断处理, 不落盘部分目录。
+
+    旧逻辑把空页一律当末页 (completed=True), 部分目录会覆盖完整维表 (缩水回归)。
+    """
+    repo = KlineRepository(DataStore(tmp_path))
+    _seed_full_instruments(repo)
+    us_universe.save_universe(tmp_path, ["AAPL"])
+
+    class _EmptyMidPageProvider:
+        name = "fake"
+
+        def __init__(self) -> None:
+            self.page2_calls = 0
+
+        def fetch_instruments_page(self, page: int):
+            if page == 1:
+                return _inst_rows([f"S{i:04d}" for i in range(100)]), 300
+            self.page2_calls += 1
+            return [], 300  # 第 2 页限频空响应 (HTTP 200 空diff, 不抛异常)
+
+    provider = _EmptyMidPageProvider()
+    monkeypatch.setattr(us_sync, "_us_provider", lambda: provider)
+    monkeypatch.setattr(us_sync.time, "sleep", lambda s: None)
+    count = us_sync.sync_us_instruments(repo)
+    assert provider.page2_calls == 3, "空页退避重拉 2 次 (共 3 次请求)"
+    assert count == 13352, "中断 → 沿用既有完整维表, 部分目录不落盘"
+
+
+def test_us_sync_instruments_empty_page_retries_then_completes(tmp_path, monkeypatch):
+    """空页退避重拉后恢复 → 正常完成全量落盘 (重试不误伤正常扫描)。"""
+    repo = KlineRepository(DataStore(tmp_path))
+    us_universe.save_universe(tmp_path, ["AAPL"])
+
+    class _FlakyThenOkProvider:
+        name = "fake"
+
+        def __init__(self) -> None:
+            self.page2_calls = 0
+
+        def fetch_instruments_page(self, page: int):
+            if page == 1:
+                return _inst_rows([f"S{i:04d}" for i in range(100)]), 200
+            self.page2_calls += 1
+            if self.page2_calls == 1:
+                return [], 200  # 首次限频空响应
+            return _inst_rows([f"S{i:04d}" for i in range(100, 200)]), 200
+
+    provider = _FlakyThenOkProvider()
+    monkeypatch.setattr(us_sync, "_us_provider", lambda: provider)
+    monkeypatch.setattr(us_sync.time, "sleep", lambda s: None)
+    count = us_sync.sync_us_instruments(repo)
+    assert provider.page2_calls == 2, "空页重试一次即恢复"
+    assert count == 200, "恢复后全量落盘 (非部分)"
+    assert repo.get_us_instruments().height == 200
+
