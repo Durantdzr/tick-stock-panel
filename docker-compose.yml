@@ -23,6 +23,11 @@ services:
       - DATA_DIR=/app/data
       # 将主机 Codex Desktop 的 loopback local-access 端点映射到 Docker host gateway。
       - CODEX_DOCKER_HOST=host.docker.internal
+      # 国内数据源直连不走代理: 东财/腾讯/新浪是国内站点, 经海外代理节点会被
+      # geo-block 或限频断流 (实测 NAS 上 clist 目录整页空响应), 而直连稳定。
+      # httpx trust_env 尊重 NO_PROXY; binance/yahoo/coingecko 不在此列继续走代理。
+      - NO_PROXY=localhost,127.0.0.1,.eastmoney.com,.gtimg.cn,.sina.com.cn,.sinajs.cn
+      - no_proxy=localhost,127.0.0.1,.eastmoney.com,.gtimg.cn,.sina.com.cn,.sinajs.cn
     volumes:
       - ./data:/app/data
       - ./tiers.yaml:/app/tiers.yaml:ro
