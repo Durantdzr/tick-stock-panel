@@ -59,7 +59,8 @@ _EM_FS_A_SHARE = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 _EM_CONCURRENCY = 8
 _EM_TIMEOUT_S = 20.0
 _EM_BOARD_RETRIES = 1
-_EM_PAGES_MAX = 20          # fanout 目录/成员翻页上限 (562 板块目录 6 页即完)
+_EM_PAGES_MAX = 50          # fanout 目录/成员翻页上限 (目录 6 页即完; 巨型指数型
+                            # 板块如富时罗素概念 3895 成员需 40 页)
 _EM_STOCK_PAGES_MAX = 65    # 全 A 股扁平拉取 (约 5900 只 / 59 页)
 
 _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths", "ext_gn_em", "ext_hy_em")
