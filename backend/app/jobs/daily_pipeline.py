@@ -1103,15 +1103,19 @@ def _run_tracked(fn, job_label: str, *, trigger: str = "daily", label: str | Non
 
 
 def _run_market_sync(repo, market: str, *, with_minute: bool,
-                     skip_non_trading_day: bool = False, on_progress=None) -> dict:
+                     skip_non_trading_day: bool = False, on_progress=None,
+                     minute_hours: int = 72) -> dict:
     """统一市场同步任务体 (crypto/us), 定时/自动/手动三路共用。
 
+    minute_hours: crypto 分钟K近窗小时数 (仅 crypto 消费; 手动含分钟K默认
+    72h 全窗, 自动同步按同步间隔自适应小窗)。
     run_*_sync 内部吞异常返回 ok=False —— 这里翻译成异常, 让
     _tracked_sync_flow 记 failed 而不是 succeed。
     """
     if market == "crypto":
         from app.services import crypto_sync
         result = crypto_sync.run_crypto_sync(repo, with_minute=with_minute,
+                                             minute_hours=minute_hours,
                                              on_progress=on_progress)
     elif market == "us":
         from app.services import us_sync
@@ -1202,10 +1206,15 @@ def _register_market_auto_sync_job(scheduler, repo, market: str) -> None:
         if market == "us" and not _us_auto_sync_allowed():
             logger.debug("auto us_sync 跳过: 非美股交易日盘中")
             return
+        # crypto 分钟K自适应小窗: 覆盖 4 个同步间隔 (兜住偶发跳轮), 2h 起步
+        # 12h 封顶 —— ≤16h 窗口每标的仅 1 页请求, 15 分钟一轮不再拖 6 分钟。
+        # 窗外缺口由手动「含分钟K」(72h 全窗) 补齐。
+        minute_hours = max(2, min(12, (prefs["interval_minutes"] * 4 + 59) // 60))
         _run_tracked(
             lambda on_progress=None: _run_market_sync(
                 repo, market, with_minute=True,
-                skip_non_trading_day=(market == "us")),
+                skip_non_trading_day=(market == "us"),
+                minute_hours=minute_hours),
             f"{market}_sync", trigger="auto", label=f"{market}_sync")
 
     scheduler.add_job(

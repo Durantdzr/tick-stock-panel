@@ -222,8 +222,13 @@ def _recompute_crypto_enriched(repo, *, since_date=None) -> int:
     return enriched.height
 
 
-def sync_crypto_minute(repo, days: int = 3, on_progress=None) -> dict:
-    """同步白名单标的近 N 天 1 分钟K (可选步骤)。"""
+def sync_crypto_minute(repo, hours: int = 72, on_progress=None) -> dict:
+    """同步白名单标的近 N 小时 1 分钟K (可选步骤)。
+
+    默认 72h (= 3 天) 为手动「含分钟K」全窗; 自动同步传小窗 (见
+    daily_pipeline._wrapped) — 15 分钟一次拉 3 天窗口会把同步拖到 6 分钟+
+    且长期占用重任务执行槽。≤16h 的窗口每标的仅 1 页请求 (limit=1000)。
+    """
     from app.services.kline_sync import _write_minute_partition
 
     provider = _crypto_provider()
@@ -232,7 +237,7 @@ def sync_crypto_minute(repo, days: int = 3, on_progress=None) -> dict:
     if not symbols:
         return {"ok": False, "error": "crypto 白名单为空"}
     end = datetime.now()
-    start = end - timedelta(days=max(1, days))
+    start = end - timedelta(hours=max(1, hours))
     minute_dir = repo.store.data_dir / "kline_crypto_minute"
     written = 0
     errors: list[str] = []
@@ -251,10 +256,12 @@ def sync_crypto_minute(repo, days: int = 3, on_progress=None) -> dict:
     return {"ok": True, "rows": written, "symbols": len(symbols), "errors": errors}
 
 
-def run_crypto_sync(repo, *, with_minute: bool = False, on_progress=None) -> dict:
+def run_crypto_sync(repo, *, with_minute: bool = False, minute_hours: int = 72,
+                    on_progress=None) -> dict:
     """完整 crypto 同步入口 (instruments → daily → enriched → 可选 minute)。
 
     加锁串行 (重复触发直接返回进行中状态); 结果缓存在 _last_status。
+    minute_hours: 分钟K近窗小时数 (手动含分钟K默认 72h 全窗, 自动同步传小窗)。
     on_progress: (stage, pct, msg) 阶段回调, 供任务库跟踪 (enriched 在
     sync_crypto_daily 内部完成, 回调在 daily 之后)。None 时零开销。
     """
@@ -280,7 +287,7 @@ def run_crypto_sync(repo, *, with_minute: bool = False, on_progress=None) -> dic
         daily = sync_crypto_daily(repo)
         _report("daily", 50, f"日K {daily.get('rows', 0)} 行")
         _report("enriched", 80, f"指标 {daily.get('enriched_rows', 0)} 行")
-        minute = sync_crypto_minute(repo) if with_minute else None
+        minute = sync_crypto_minute(repo, hours=minute_hours) if with_minute else None
         if minute is not None:
             _report("minute", 90, f"分钟K {minute.get('rows', 0)} 行")
         _last_status = {

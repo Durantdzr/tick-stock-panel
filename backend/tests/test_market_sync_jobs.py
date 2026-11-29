@@ -353,3 +353,49 @@ def test_auto_wrapped_silent_skip_creates_no_record(tmp_path, store, monkeypatch
         time.sleep(0.05)
     assert rec is not None, "auto 记录未产生"
     assert rec["status"] == "succeeded"
+
+
+def test_crypto_auto_sync_minute_window_adaptive(tmp_path, store, monkeypatch):
+    """crypto 自动同步分钟K按同步间隔自适应小窗 (15min→2h, 60min→4h), 非 72h 全窗。
+
+    回归: 每 15 分钟一轮 72h 窗口 (195 标的 × 5 页 1m K) 把同步拖到 6 分钟+
+    并长期占用重任务执行槽, 看板侧表现为「同步进行中」久挂不落。
+    """
+    from app.jobs import daily_pipeline
+    from app.services import crypto_sync, preferences
+
+    _patch_prefs_storage(monkeypatch)
+    captured: dict = {}
+
+    def _fake_run(repo, *, with_minute=False, minute_hours=72,
+                  skip_non_trading_day=False, on_progress=None):
+        captured["minute_hours"] = minute_hours
+        return {"ok": True, "instruments": 0,
+                "daily": {"rows": 0, "errors": []}, "minute": None}
+
+    monkeypatch.setattr(crypto_sync, "run_crypto_sync", _fake_run)
+
+    for interval, expected in ((15, 2), (60, 4)):
+        monkeypatch.setattr(preferences, "load", lambda iv=interval: {
+            "crypto_auto_sync": {"enabled": True, "interval_minutes": iv}})
+        sched = _StubScheduler()
+        daily_pipeline._register_crypto_auto_sync_job(sched, repo=object())
+        captured.clear()
+        store.clear()
+        sched.added[0]["fn"]()
+        # 等 job 到终态再进下一轮: 全局单飞/执行槽是进程级的, 泄漏 running
+        # 会污染后续用例 (与上方 us 用例同款终态轮询)。
+        deadline = time.monotonic() + 10
+        rec = None
+        while time.monotonic() < deadline:
+            recs = [r for r in store.list_recent(limit=5)
+                    if r.get("trigger") == "auto" and r.get("label") == "crypto_sync"
+                    and r.get("status") in ("succeeded", "failed")]
+            if recs:
+                rec = recs[0]
+                break
+            time.sleep(0.05)
+        assert rec is not None, f"间隔 {interval}min 的 auto 记录未产生"
+        assert rec["status"] == "succeeded"
+        assert captured.get("minute_hours") == expected, (
+            f"间隔 {interval}min 的分钟K近窗应为 {expected}h")
