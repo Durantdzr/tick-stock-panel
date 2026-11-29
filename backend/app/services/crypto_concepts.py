@@ -12,7 +12,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
+from typing import Any
+
+import httpx
+import polars as pl
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +31,21 @@ DEFAULT_CONCEPTS: dict[str, list[str]] = {
     "数字黄金": ["BTCUSDT"],
     "CEX 平台币": ["BNBUSDT"],
 }
+
+# CoinGecko 分类自动刷新: category_id → 概念名 (id 经 /coins/categories/list 实测校准,
+# 2026-11-29; payments 无对应公开分类故缺席, 用户可手动维护)。
+# 刷新只替换这些「标准概念」, 用户自定义概念 (其他名字) 原样保留。
+_CG_BASE = "https://api.coingecko.com/api/v3"
+CG_CATEGORY_CONCEPTS: dict[str, str] = {
+    "layer-1": "L1",
+    "layer-2": "L2",
+    "decentralized-finance-defi": "DeFi",
+    "meme-token": "MEME",
+    "oracle": "预言机",
+    "smart-contract-platform": "智能合约",
+}
+_CG_TIMEOUT_S = 15.0
+_CG_PER_PAGE = 250  # 白名单均为市值前列, 首页 250 足够覆盖
 
 
 def concepts_path(data_dir: Path) -> Path:
@@ -87,3 +107,93 @@ def concept_of_symbol(concepts: dict[str, list[str]]) -> dict[str, list[str]]:
         for symbol in members:
             out.setdefault(symbol, []).append(name)
     return out
+
+
+# ---------------------------------------------------------------------------
+# CoinGecko 分类自动刷新
+# ---------------------------------------------------------------------------
+
+def _cg_get_json(url: str, *, attempts: int = 2) -> Any:
+    """CoinGecko 公开接口 GET (httpx trust_env 默认走代理), 短退避重试。"""
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            resp = httpx.get(
+                url, timeout=_CG_TIMEOUT_S, follow_redirects=True,
+                headers={"User-Agent": "tick-stock-panel/1.0"},
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:  # noqa: BLE001 — 重试后统一抛出
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise last  # type: ignore[misc]
+
+
+def coingecko_category_members(category_id: str, *, per_page: int = _CG_PER_PAGE) -> list[str]:
+    """某 CoinGecko 分类下的币种 base symbol 清单 (小写, 市值降序首页)。"""
+    data = _cg_get_json(
+        f"{_CG_BASE}/coins/markets?vs_currency=usd&category={category_id}"
+        f"&per_page={per_page}&page=1"
+    )
+    if not isinstance(data, list):
+        raise ValueError(f"CoinGecko 分类 {category_id} 响应形态异常")
+    return [
+        str(c.get("symbol") or "").strip().lower()
+        for c in data if isinstance(c, dict)
+    ]
+
+
+def base_symbol_map(instruments: pl.DataFrame) -> dict[str, str]:
+    """现货维表 (Binance baseAsset 写在 name 列, 小写) → 白名单现货 symbol。
+
+    合约行 (.P, 含 1000 前缀 base) 不参与映射 — 概念成员统一为现货 symbol,
+    聚合层已按现货口径消费; 同名 base 现货优先。
+    """
+    if instruments.is_empty() or "name" not in instruments.columns:
+        return {}
+    out: dict[str, str] = {}
+    for base, symbol in zip(
+        instruments["name"].to_list(), instruments["symbol"].to_list(), strict=True,
+    ):
+        sym = str(symbol or "").strip().upper()
+        if not sym or sym.endswith(".P"):
+            continue
+        base_l = str(base or "").strip().lower()
+        if base_l and base_l not in out:
+            out[base_l] = sym
+    return out
+
+
+def refresh_concepts_from_coingecko(
+    data_dir: Path, base_to_symbol: dict[str, str],
+) -> dict:
+    """从 CoinGecko 分类自动刷新概念映射 (标准概念替换, 用户自定义保留)。
+
+    base_to_symbol: base_symbol_map() 产物 — 现货维表小写 base → 白名单 symbol。
+    合并口径: CG_CATEGORY_CONCEPTS 覆盖的标准概念按拉取结果整体替换;
+    用户自定义概念 (其余名字) 原样保留; 拉取失败/白名单无成员的标准概念
+    沿用旧值。全部分类失败不动盘。
+    返回 {"concepts": 清洗后映射, "errors": [..]}。
+    """
+    existing = load_concepts(data_dir)
+    refreshed: dict[str, list[str]] = {}
+    errors: list[str] = []
+    for category_id, label in CG_CATEGORY_CONCEPTS.items():
+        try:
+            members = coingecko_category_members(category_id)
+        except Exception as e:  # noqa: BLE001 — 单分类失败: 沿用旧值留痕
+            errors.append(f"{label}({category_id}): {e}")
+            continue
+        syms = sorted({base_to_symbol[b] for b in members if b in base_to_symbol})
+        if syms:
+            refreshed[label] = syms
+        else:
+            errors.append(f"{label}({category_id}): 白名单内无成员 (维表未同步?)")
+    if not refreshed:
+        return {"concepts": existing, "errors": errors or ["CoinGecko 全部分类拉取失败"]}
+
+    # 标准概念: 拉到才替换 (未拉到/无成员沿用旧值); 用户自定义概念始终保留
+    merged = {**{k: v for k, v in existing.items() if k not in refreshed}, **refreshed}
+    saved = save_concepts(data_dir, merged)
+    return {"concepts": saved, "errors": errors}

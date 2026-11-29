@@ -12,6 +12,8 @@ fanout 配方字段:
   url                第二级请求地址 (与 pull.url 同走标识头 + auth 鉴权)
   param              第二级请求的查询参数名, 取值为第一级条目的 id_field
   id_field           第一级条目中作为第二级参数的字段
+  id_prefix          拼在 id_field 取值前的前缀 (可选; 东财成分接口 fs=b:BKxxxx
+                     的目录项只给 BKxxxx, 前缀 "b:" 由这里补)
   label_field        第一级条目中作展示名的字段 (可选, 缺省用 id_field; 仅用于告警)
   items_path         第二级响应里成员数组的 dot-path (留空 = 响应本身即数组)
   member_id_field    成员对象里取标的代码的字段
@@ -22,6 +24,10 @@ fanout 配方字段:
   separator          多类别拼接符 (概念用 ";", 行业层级用 "-")
   concurrency        并发上限 (可选, 默认 8)
   retries            单条目失败重试次数 (可选, 默认 1; 用尽进失败补拉)
+  page_param         目录与成员请求的页码参数名 (可选, 缺省不分页 = 单请求;
+                     设置后按响应 total 翻页直至拉满/空页/达 max_pages,
+                     东财 clist 的 pz 服务端上限 100, 大目录/大板块必须翻页)
+  max_pages          page_param 启用时的页数上限 (可选, 默认 20)
 
 产出: 行方向由「类别 → 成员」反转为「成员 → 类别清单」, 与单请求路径的
 行结构一致, 下游 rows_to_parquet / 分析页零改动。
@@ -50,6 +56,8 @@ _DEFAULT_RETRIES = 1
 _RATE_LIMIT_WAIT_S = 30.0
 _RATE_LIMIT_JITTER_S = 10.0   # 抖动打散并发重试的惊群
 _REPLENISH_ROUNDS = 3         # 主轮后对失败条目的补拉轮次上限
+_DEFAULT_MAX_PAGES = 20       # page_param 翻页的页数上限 (防 runaway)
+_PAGE_THROTTLE_S = 0.2        # 同一条目翻页间的节流
 _sleep = asyncio.sleep        # 测试注入点: 替换后可消除真实等待
 
 _REQUIRED_KEYS = (
@@ -72,6 +80,67 @@ def _raise_on_envelope_error(data: Any) -> None:
         code = data.get("code")
         if code not in (0, None, "0"):
             raise ValueError(f"接口返回错误 code={code}: {data.get('message', '')}")
+
+
+def _total_of(data: Any, items_path: str) -> int | None:
+    """从响应推导总数: items_path="data.diff" → 取 data.total (缺省 None)。"""
+    parts = [p for p in (items_path or "").split(".") if p]
+    if len(parts) < 2:
+        return None
+    node: Any = data
+    for p in parts[:-1]:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(p)
+    if not isinstance(node, dict):
+        return None
+    try:
+        return int(node.get("total"))
+    except (TypeError, ValueError):
+        return None
+
+
+async def _fetch_paged_json(
+    pull, config_id: str, target_date, base_url: str, page_param: str,
+    items_path: str, max_pages: int, *,
+    page_start: int = 1, throttle: bool = False,
+) -> list[dict]:
+    """按 total 翻页拉取一个列表接口 → 全量行 (pz 服务端截断防护)。
+
+    页间停止条件: 空页 / 累计 ≥ total / 达 max_pages (留痕警告)。
+    pz 未截断时第 1 页即满足 total, 行为退化为单请求。
+    """
+    from app.services.ext_pull import (
+        _append_query_params,
+        _extract_rows,
+        _request_json,
+    )
+
+    rows: list[dict] = []
+    total: int | None = None
+    for page in range(page_start, page_start + max_pages):
+        data = await _request_json(
+            pull, config_id, target_date,
+            url_override=_append_query_params(base_url, {page_param: str(page)}),
+        )
+        _raise_on_envelope_error(data)
+        page_rows = _extract_rows(data, items_path)
+        page_total = _total_of(data, items_path)
+        if page_total:
+            total = page_total
+        rows.extend(r for r in page_rows if isinstance(r, dict))
+        if not page_rows:
+            break
+        if total is not None and len(rows) >= total:
+            break
+        if throttle:
+            await _sleep(_PAGE_THROTTLE_S)
+    else:
+        logger.warning(
+            "fanout 分页达 max_pages=%d 上限 (累计 %d 行, total=%s), 结果可能不完整",
+            max_pages, len(rows), total,
+        )
+    return rows
 
 
 async def fetch_fanout_rows(config: ExtConfig, target_date=None) -> list[dict]:
@@ -98,10 +167,18 @@ async def _fetch_fanout_rows(config: ExtConfig, target_date=None) -> list[dict]:
     if missing:
         raise ValueError(f"fanout 配方缺少必填项: {', '.join(missing)}")
 
-    # ---- 第一级: 类别清单 ----
-    catalog = await _request_json(pull, config.id, target_date)
-    _raise_on_envelope_error(catalog)
-    items = _extract_rows(catalog, pull.response_path)
+    # ---- 第一级: 类别清单 (page_param 启用时按 total 翻页) ----
+    page_param = str(fanout.get("page_param") or "").strip()
+    max_pages = int(fanout.get("max_pages") or _DEFAULT_MAX_PAGES)
+    if page_param:
+        items = await _fetch_paged_json(
+            pull, config.id, target_date, pull.url, page_param,
+            pull.response_path, max_pages,
+        )
+    else:
+        catalog = await _request_json(pull, config.id, target_date)
+        _raise_on_envelope_error(catalog)
+        items = _extract_rows(catalog, pull.response_path)
 
     id_field = fanout["id_field"]
     label_field = fanout.get("label_field") or id_field
@@ -124,12 +201,19 @@ async def _fetch_fanout_rows(config: ExtConfig, target_date=None) -> list[dict]:
         await _sleep(_RATE_LIMIT_WAIT_S + random.uniform(0, _RATE_LIMIT_JITTER_S))
 
     async def _members(entry: dict) -> list[dict] | None:
+        id_value = str(entry[id_field]).strip()
         member_url = _append_query_params(
-            fanout["url"], {fanout["param"]: str(entry[id_field]).strip()}
+            fanout["url"],
+            {fanout["param"]: f"{fanout.get('id_prefix') or ''}{id_value}"},
         )
         async with sem:
             for attempt in range(retries + 1):
                 try:
+                    if page_param:
+                        return await _fetch_paged_json(
+                            pull, config.id, None, member_url, page_param,
+                            fanout.get("items_path") or "", max_pages,
+                        )
                     data = await _request_json(
                         pull, config.id, None, url_override=member_url
                     )

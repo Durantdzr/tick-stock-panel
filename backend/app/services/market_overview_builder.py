@@ -239,7 +239,7 @@ def _dimension_values(raw: Any) -> list[str]:
     values = [
         v.strip()
         for v in _DIMENSION_SEP.split(str(raw).strip())
-        if v.strip() and v.strip().casefold() not in {"nan", "none", "null"}
+        if v.strip() and v.strip().casefold() not in {"nan", "none", "null", "-"}
     ]
     return values
 

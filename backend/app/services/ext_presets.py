@@ -51,7 +51,22 @@ _FUYAO_BOARD_RETRIES = 1
 # 复用 fuyao 行情插件的凭据 (secrets.json: fuyao_api_key / 环境变量 FUYAO_API_KEY)
 _FUYAO_KEY_REF = "fuyao_api_key"
 
-_PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
+# 东财 push2 clist 公开接口 (免 Key, 信封无 code 键; pz 服务端上限 100 需翻页)
+# 板块 fs 码: m:90+t:1 地域 / t:2 行业 (申万三级细分) / t:3 概念; 个股 f100 = 申万行业
+_EM_CLIST = "https://push2.eastmoney.com/api/qt/clist/get"
+_EM_FS_BOARD_CONCEPT = "m:90+t:3"
+_EM_FS_A_SHARE = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
+_EM_CONCURRENCY = 8
+_EM_TIMEOUT_S = 20.0
+_EM_BOARD_RETRIES = 1
+_EM_PAGES_MAX = 20          # fanout 目录/成员翻页上限 (562 板块目录 6 页即完)
+_EM_STOCK_PAGES_MAX = 65    # 全 A 股扁平拉取 (约 5900 只 / 59 页)
+
+_PRESET_IDS = ("ext_gn_ths", "ext_hy_ths", "ext_gn_em", "ext_hy_em")
+# v2 播种: 东财预设晚于 v1 机制上线, 老库需按 v2 标记补建 (语义与 v1 一致:
+# 补建一次, 之后用户删除不复活)
+_V2_PRESET_IDS = ("ext_gn_em", "ext_hy_em")
+_SEED_MARKER_V2 = ".builtin_presets_seeded_v2"
 
 # 播种标记: 出厂预设只在标记缺失 (首次安装/老库首次升级到播种机制) 时创建。
 _SEED_MARKER = ".builtin_presets_seeded"
@@ -161,8 +176,110 @@ def _industry_preset() -> ExtConfig:
     )
 
 
+def _eastmoney_concept_preset() -> ExtConfig:
+    """扩展概念 (ext_gn_em) — 东财概念板块, 免 Key 公开接口。
+
+    与 ext_gn_ths (fuyao, 需 API Key) 共存: overview 聚合按组名合并,
+    无 Key 部署 (NAS) 由本表提供概念口径。两级拉取: 概念板块目录
+    (m:90+t:3, 562 个) → 逐板块成分股 (fs=b:BKxxxx), 反转为
+    「股票 → 所属概念」。pz 服务端上限 100, 目录/成员均按 total 翻页。
+    """
+    catalog_url = (
+        f"{_EM_CLIST}?pz=100&po=1&np=1&fltt=2&invt=2&fid=f12"
+        f"&fs={_EM_FS_BOARD_CONCEPT}&fields=f12,f14"
+    )
+    member_url = f"{_EM_CLIST}?pz=100&po=1&np=1&fltt=2&invt=2&fid=f12&fields=f12,f14"
+    return ExtConfig(
+        id="ext_gn_em",
+        label="东财概念",
+        mode="snapshot",
+        fields=[
+            ExtField("symbol", "string", "标的代码"),
+            ExtField("code", "string", "代码"),
+            ExtField("股票代码", "string", "股票代码"),
+            ExtField("股票简称", "string", "股票简称"),
+            ExtField("所属东财概念", "string", "所属东财概念"),
+        ],
+        description="东财概念板块分类 (push2 clist 公开接口, 免 Key; 板块目录+成分股翻页拉全)",
+        symbol_map={"type": "mapped", "col": "股票代码"},
+        code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
+        pull=PullConfig(
+            url=catalog_url,
+            method="GET",
+            response_path="data.diff",
+            timeout_seconds=int(_EM_TIMEOUT_S),
+            schedule_minutes=1440,
+            enabled=True,
+            fanout={
+                "url": member_url,
+                "param": "fs",
+                "id_prefix": "b:",  # 目录项只有 BKxxxx, 成分接口要求 fs=b:BKxxxx
+                "id_field": "f12",
+                "label_field": "f14",
+                "items_path": "data.diff",
+                "member_id_field": "f12",
+                "member_label_field": "f14",
+                "symbol_col": "股票代码",
+                "name_col": "股票简称",
+                "value_col": "所属东财概念",
+                "separator": ";",
+                "concurrency": _EM_CONCURRENCY,
+                "retries": _EM_BOARD_RETRIES,
+                "page_param": "pn",
+                "max_pages": _EM_PAGES_MAX,
+            },
+        ),
+    )
+
+
+def _eastmoney_industry_preset() -> ExtConfig:
+    """扩展行业 (ext_hy_em) — 东财个股 f100 申万行业, 免 Key。
+
+    行业走扁平拉取 (无需 fanout): 全 A 股 clist 自带 f100 行业字段,
+    每股一条直接成表 (约 5900 只 / 59 页)。行业名为干净标签 (无 "-" 层级),
+    overview industry_rank 聚合按标签分组即可。
+    """
+    return ExtConfig(
+        id="ext_hy_em",
+        label="东财行业",
+        mode="snapshot",
+        fields=[
+            ExtField("symbol", "string", "标的代码"),
+            ExtField("code", "string", "代码"),
+            ExtField("股票代码", "string", "股票代码"),
+            ExtField("股票简称", "string", "股票简称"),
+            ExtField("所属东财行业", "string", "所属东财行业"),
+        ],
+        description="东财行业分类 (个股 clist f100 申万行业, push2 公开接口, 免 Key; 扁平翻页拉全 A 股)",
+        symbol_map={"type": "mapped", "col": "股票代码"},
+        code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
+        pull=PullConfig(
+            url=(
+                f"{_EM_CLIST}?po=1&np=1&fltt=2&invt=2&fid=f12"
+                f"&fs={_EM_FS_A_SHARE}&fields=f12,f14,f100"
+            ),
+            method="GET",
+            response_path="data.diff",
+            field_map={"f12": "股票代码", "f14": "股票简称", "f100": "所属东财行业"},
+            timeout_seconds=int(_EM_TIMEOUT_S),
+            schedule_minutes=1440,
+            enabled=True,
+            page_param="pn",
+            page_size_param="pz",
+            page_size=100,
+            page_start=1,
+            max_pages=_EM_STOCK_PAGES_MAX,
+        ),
+    )
+
+
 def _presets() -> list[ExtConfig]:
-    return [_concept_preset(), _industry_preset()]
+    return [
+        _concept_preset(),
+        _industry_preset(),
+        _eastmoney_concept_preset(),
+        _eastmoney_industry_preset(),
+    ]
 
 
 def get_preset(config_id: str) -> ExtConfig | None:
@@ -191,6 +308,8 @@ _RETIRED_FACTORY_PULLS: dict[str, tuple[dict, ...]] = {
 _FACTORY_DESC_PREFIXES = (
     "同花顺概念分类",
     "同花顺行业分类",
+    "东财概念板块分类",
+    "东财行业分类",
 )
 
 
@@ -229,12 +348,17 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
     """
     store = ExtConfigStore(data_dir)
     marker = data_dir / "ext_data" / _SEED_MARKER
+    marker_v2 = data_dir / "ext_data" / _SEED_MARKER_V2
     first_install = not marker.exists()
+    seed_v2_pending = not marker_v2.exists()
     for config in _presets():
         try:
             existing = store.get(config.id)
             if existing is None:
-                if first_install:
+                # v1 预设仅在首装创建; v2 (东财) 预设对已播种老库按 v2 标记补建一次
+                allow_create = first_install or (
+                    config.id in _V2_PRESET_IDS and seed_v2_pending)
+                if allow_create:
                     store.upsert(config)
                     logger.info("内置扩展表 %s 配置已就绪 (含出厂拉取配方)", config.id)
                 continue  # 已播种后缺失 = 用户删除过, 不复活
@@ -261,3 +385,9 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
             atomic_write_text(marker, "")
         except Exception as e:  # noqa: BLE001 — 启动契约: 标记失败不阻断
             logger.warning("内置预设播种标记写入失败 (下次启动会重试创建): %s", e)
+    if seed_v2_pending:
+        try:
+            marker_v2.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(marker_v2, "")
+        except Exception as e:  # noqa: BLE001 — 启动契约: 标记失败不阻断
+            logger.warning("v2 播种标记写入失败 (下次启动会重试补建): %s", e)

@@ -9,6 +9,7 @@ crypto 是独立市场: 数据走 crypto 专用数据源 (默认 binance 插件)
 from __future__ import annotations
 
 import logging
+import threading
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -65,6 +66,34 @@ def put_concepts(request: Request, body: ConceptsIn):
         raise HTTPException(status_code=422, detail="概念映射不能为空")
     cleaned = crypto_concepts.save_concepts(request.app.state.repo.store.data_dir, body.concepts)
     return cleaned
+
+
+_refresh_lock = threading.Lock()
+
+
+@router.post("/concepts/refresh")
+def post_refresh_concepts(request: Request):
+    """从 CoinGecko 分类自动刷新概念映射 (免 Key, 走代理)。
+
+    CG_CATEGORY_CONCEPTS 覆盖的标准概念 (L1/L2/DeFi/MEME/预言机/智能合约)
+    按分类成员整体替换, 用户自定义概念原样保留; 同步任务在维表重扫后也会
+    自动触发同一刷新 (≈12h 节奏)。全部分类失败时不动盘, 原映射原样返回。
+    """
+    if not _refresh_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="概念刷新已在进行中")
+    try:
+        repo = request.app.state.repo
+        base_map = crypto_concepts.base_symbol_map(repo.get_crypto_instruments())
+        if not base_map:
+            raise HTTPException(
+                status_code=422, detail="加密货币维表为空, 请先执行一次数据同步")
+        result = crypto_concepts.refresh_concepts_from_coingecko(
+            repo.store.data_dir, base_map)
+        if result.get("errors"):
+            logger.warning("crypto 概念 CoinGecko 刷新部分失败: %s", result["errors"][:3])
+        return result
+    finally:
+        _refresh_lock.release()
 
 
 @router.post("/sync")

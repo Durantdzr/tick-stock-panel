@@ -119,6 +119,24 @@ def sync_crypto_instruments(repo) -> int:
     return filtered.height
 
 
+def _refresh_concepts_fail_soft(repo) -> None:
+    """维表重扫后顺带从 CoinGecko 刷新概念映射 (失败只留 warning, 不影响同步)。"""
+    try:
+        from app.services import crypto_concepts
+
+        base_map = crypto_concepts.base_symbol_map(repo.get_crypto_instruments())
+        result = crypto_concepts.refresh_concepts_from_coingecko(
+            repo.store.data_dir, base_map)
+        errors = result.get("errors") or []
+        if errors:
+            logger.warning("crypto 概念 CoinGecko 刷新部分失败: %s", errors[:3])
+        else:
+            logger.info("crypto 概念映射已从 CoinGecko 自动刷新 (%d 个标准概念)",
+                        len(crypto_concepts.CG_CATEGORY_CONCEPTS))
+    except Exception as e:  # noqa: BLE001 — 概念是看板辅助数据, 不阻断同步
+        logger.warning("crypto 概念 CoinGecko 自动刷新失败 (不影响同步): %s", e)
+
+
 def sync_crypto_daily(repo, *, incremental: bool = True, on_progress=None) -> dict:
     """同步白名单标的日K并重算 enriched。返回状态摘要。"""
     provider = _crypto_provider()
@@ -252,8 +270,13 @@ def run_crypto_sync(repo, *, with_minute: bool = False, on_progress=None) -> dic
             on_progress(stage, pct, msg)
 
     try:
+        fresh = _instruments_fresh(repo)
         instruments = sync_crypto_instruments(repo)
         _report("instruments", 10, f"维表 {instruments} 只")
+        if not fresh:
+            # 维表真正重扫过 (≈12h 节奏) → 顺带从 CoinGecko 刷新概念映射
+            # (fail-soft: 概念刷新失败只留 warning, 不影响同步结果)
+            _refresh_concepts_fail_soft(repo)
         daily = sync_crypto_daily(repo)
         _report("daily", 50, f"日K {daily.get('rows', 0)} 行")
         _report("enriched", 80, f"指标 {daily.get('enriched_rows', 0)} 行")

@@ -293,6 +293,143 @@ def test_pull_config_roundtrip_preserves_fanout(tmp_path: Path) -> None:
     assert loaded.pull.fanout == config.pull.fanout
 
 
+# ---- 东财 push2 形态: 无 code 信封 + fs=b: 前缀 + total 翻页 ----
+
+_EM_CLIST = "/api/qt/clist/get"
+
+
+def _em_response(diff: list[dict], total: int) -> httpx.Response:
+    """东财 clist 信封: 无 code 键 (envelope check 必须放行), data.diff + data.total。"""
+    return httpx.Response(200, json={"data": {"diff": diff, "total": total}})
+
+
+def _em_config(**fanout_overrides) -> ExtConfig:
+    """东财概念表配置: 与出厂 ext_gn_em 预设同构 (fs=b: 前缀 + pn 翻页)。"""
+    fanout = {
+        "url": f"https://push2.eastmoney.com{_EM_CLIST}?pz=2&np=1&fields=f12,f14",
+        "param": "fs",
+        "id_prefix": "b:",
+        "id_field": "f12",
+        "label_field": "f14",
+        "items_path": "data.diff",
+        "member_id_field": "f12",
+        "member_label_field": "f14",
+        "symbol_col": "股票代码",
+        "name_col": "股票简称",
+        "value_col": "所属东财概念",
+        "separator": ";",
+        "concurrency": 4,
+        "retries": 1,
+    }
+    fanout.update(fanout_overrides)
+    return ExtConfig(
+        id="ext_gn_em",
+        label="东财概念",
+        mode="snapshot",
+        fields=[
+            ExtField("symbol", "string", "标的代码"),
+            ExtField("code", "string", "代码"),
+            ExtField("股票代码", "string", "股票代码"),
+            ExtField("股票简称", "string", "股票简称"),
+            ExtField("所属东财概念", "string", "所属东财概念"),
+        ],
+        symbol_map={"type": "mapped", "col": "股票代码"},
+        code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
+        pull=PullConfig(
+            url=f"https://push2.eastmoney.com{_EM_CLIST}?pz=2&np=1&fs=m:90+t:3&fields=f12,f14",
+            response_path="data.diff",
+            fanout=fanout,
+        ),
+    )
+
+
+def test_fanout_em_no_code_envelope_and_id_prefix(mock_http) -> None:
+    """东财形态: 响应无 code 键放行; 成员请求参数值带 id_prefix (fs=b:BKxxxx)。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params.get("fs", ""))
+        if request.url.params.get("fs", "").startswith("b:"):
+            return _em_response([{"f12": "600519", "f14": "贵州茅台"}], 1)
+        return _em_response(
+            [{"f12": "BK1", "f14": "半导体"}, {"f12": "BK2", "f14": "光刻机"}], 2
+        )
+
+    mock_http(httpx.MockTransport(handler))
+    rows = asyncio.run(fetch_fanout_rows(_em_config()))
+
+    assert "b:BK1" in seen and "b:BK2" in seen, "成员参数未拼上 b: 前缀"
+    by_symbol = {r["股票代码"]: r for r in rows}
+    assert by_symbol["600519"]["所属东财概念"] == "半导体;光刻机"
+
+
+def test_fanout_page_param_paging_stops_at_total(mock_http) -> None:
+    """page_param 启用: 目录 pz 截断时按 total 翻页拉满 (东财 pz 上限 100)。"""
+    member_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fs = request.url.params.get("fs", "")
+        if fs.startswith("b:"):
+            member_calls.append(fs)
+            return _em_response([{"f12": "600519", "f14": "贵州茅台"}], 1)
+        pn = int(request.url.params.get("pn", "1"))
+        pages = {
+            1: [{"f12": "BK1", "f14": "半导体"}, {"f12": "BK2", "f14": "光刻机"}],
+            2: [{"f12": "BK3", "f14": "算力"}],
+        }
+        return _em_response(pages.get(pn, []), 3)
+
+    mock_http(httpx.MockTransport(handler))
+    rows = asyncio.run(fetch_fanout_rows(_em_config(page_param="pn")))
+
+    assert sorted(member_calls) == ["b:BK1", "b:BK2", "b:BK3"], "目录 3 个条目须全部拉到"
+    assert len(rows) == 1, "三个板块的同一成员反转为一条, 多概念分号拼接"
+    by_symbol = {r["股票代码"]: r for r in rows}
+    assert by_symbol["600519"]["所属东财概念"] == "半导体;光刻机;算力"
+
+
+def test_fanout_page_param_member_paging(mock_http) -> None:
+    """成员超过单页 (pz 截断) 时逐板块翻页拉满, 不丢成分股。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fs = request.url.params.get("fs", "")
+        if fs == "b:BK1":
+            pn = int(request.url.params.get("pn", "1"))
+            pages = {
+                1: [{"f12": "600519", "f14": "贵州茅台"}, {"f12": "000858", "f14": "五粮液"}],
+                2: [{"f12": "300750", "f14": "宁德时代"}],
+            }
+            return _em_response(pages.get(pn, []), 3)
+        return _em_response([{"f12": "BK1", "f14": "半导体"}], 1)
+
+    mock_http(httpx.MockTransport(handler))
+    rows = asyncio.run(fetch_fanout_rows(_em_config(page_param="pn")))
+
+    assert len(rows) == 3, "板块 3 个成分股翻页后须全部到位"
+    symbols = {r["股票代码"] for r in rows}
+    assert symbols == {"600519", "000858", "300750"}
+
+
+def test_fanout_page_param_empty_page_stops(mock_http) -> None:
+    """无 total (接口不给) 时空页终止, 不空转。"""
+    pn_seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("fs", "").startswith("b:"):
+            return _em_response([{"f12": "600519", "f14": "贵州茅台"}], 1)
+        pn_seen.append(int(request.url.params.get("pn", "1")))
+        if pn_seen[-1] <= 2:
+            return _em_response([{"f12": f"BK{pn_seen[-1]}", "f14": f"板块{pn_seen[-1]}"}], 0)
+        return _em_response([], 0)
+
+    mock_http(httpx.MockTransport(handler))
+    rows = asyncio.run(fetch_fanout_rows(_em_config(page_param="pn")))
+
+    assert pn_seen == [1, 2, 3], "第 3 页空页即停 (不再发第 4 页)"
+    by_symbol = {r["股票代码"]: r for r in rows}
+    assert by_symbol["600519"]["所属东财概念"] == "板块1;板块2"
+
+
 # ---- 429 限流: 配额窗口退避 + 失败补拉轮 ----
 
 @pytest.fixture(autouse=True)

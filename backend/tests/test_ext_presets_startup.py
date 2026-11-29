@@ -19,11 +19,14 @@ from app.services.ext_data import ExtConfigStore, PullConfig
 from app.services.ext_presets import (
     _RETIRED_FACTORY_PULLS,
     _concept_preset,
+    _eastmoney_concept_preset,
+    _eastmoney_industry_preset,
     _industry_preset,
     ensure_builtin_presets,
 )
 
 _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
+_EM_PRESET_IDS = ("ext_gn_em", "ext_hy_em")
 
 
 def test_builtin_presets_ship_with_complete_pull() -> None:
@@ -180,3 +183,59 @@ def test_ensure_builtin_presets_syncs_retired_factory_description(tmp_path: Path
     final = ExtConfigStore(tmp_path).get("ext_gn_ths")
     assert final is not None
     assert final.description == "我自己的概念表, 别动"
+
+
+# ------------------------------------------------------- 东财预设 (v2 播种)
+def test_eastmoney_presets_ship_with_complete_recipes() -> None:
+    """东财预设免 Key: 概念走 fanout (fs=b: 前缀 + pn 翻页), 行业走扁平 f100 分页。"""
+    em_concept = _eastmoney_concept_preset()
+    pull = em_concept.pull
+    assert pull is not None and pull.url.startswith("https://push2.eastmoney.com")
+    assert pull.auth is None, "东财预设不得要求 API Key (免 Key 解锁 NAS 场景)"
+    assert pull.response_path == "data.diff"
+    assert "m:90+t:3" in pull.url, "概念目录 fs 码 (实测 t:3=概念 562 个)"
+    fanout = pull.fanout
+    assert fanout, "东财概念缺少两级拉取配方"
+    assert fanout.get("id_prefix") == "b:", "成分接口要求 fs=b:BKxxxx, 目录项只有 BKxxxx"
+    assert fanout.get("param") == "fs" and fanout.get("id_field") == "f12"
+    assert fanout.get("page_param") == "pn", "pz 服务端上限 100, 目录/成员必须翻页"
+    for key in ("symbol_col", "name_col", "value_col", "member_id_field"):
+        assert fanout.get(key), f"东财概念 fanout 缺少 {key}"
+
+    em_industry = _eastmoney_industry_preset()
+    ipull = em_industry.pull
+    assert ipull is not None and ipull.auth is None
+    assert ipull.fanout is None, "行业走个股 f100 扁平拉取, 不需要两级配方"
+    assert ipull.page_param == "pn" and ipull.page_size_param == "pz"
+    assert ipull.page_size == 100, "pz 服务端上限 100"
+    assert ipull.field_map and ipull.field_map.get("f100") == "所属东财行业"
+
+
+def test_v2_seeding_creates_em_presets_on_existing_install(tmp_path: Path) -> None:
+    """已播种老库 (v1 标记在, v2 标记缺) → 补建东财预设一次, 存量表不受影响。"""
+    store = ExtConfigStore(tmp_path)
+    store.upsert(_concept_preset())
+    store.upsert(_industry_preset())
+    (tmp_path / "ext_data" / ".builtin_presets_seeded").touch()  # 模拟已播种老库
+
+    asyncio.run(ensure_builtin_presets(tmp_path))
+
+    refreshed = ExtConfigStore(tmp_path)
+    for cid in _EM_PRESET_IDS:
+        config = refreshed.get(cid)
+        assert config is not None, f"老库未补建 {cid}"
+        assert config.pull is not None and config.pull.url, f"{cid} 配方不完整"
+    assert refreshed.get("ext_gn_ths") is not None, "存量 fuyao 预设被误动"
+    assert (tmp_path / "ext_data" / ".builtin_presets_seeded_v2").exists(), "v2 标记未落"
+
+
+def test_v2_deleted_em_preset_not_resurrected(tmp_path: Path) -> None:
+    """v2 补建后用户删除 → 重启不复活 (与 v1 语义一致)。"""
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+    assert store.delete("ext_gn_em") is True
+
+    asyncio.run(ensure_builtin_presets(tmp_path))
+
+    assert ExtConfigStore(tmp_path).get("ext_gn_em") is None, "v2 补建后被删除仍复活"
+    assert ExtConfigStore(tmp_path).get("ext_hy_em") is not None, "存活的另一张表不受影响"
