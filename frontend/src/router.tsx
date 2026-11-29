@@ -28,11 +28,14 @@ const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
 // Onboarding 只在首次使用时进入, Auth 只在登录页用到 — 均改按需加载
 const Onboarding = lazy(() => import('./pages/Onboarding').then(m => ({ default: m.Onboarding })))
 const Auth = lazy(() => import('./pages/Auth').then(m => ({ default: m.Auth })))
+// 长辈版 — 独立全屏界面 (无侧栏), 与 /login 同级挂在壳外
+const ElderApp = lazy(() => import('./pages/elder/ElderApp').then(m => ({ default: m.ElderApp })))
 
 const CORE_ROUTE_PATHS = new Set([
   '/',
   '/onboarding',
   '/login',
+  '/elder',
   '/overview',
   '/analysis',
   '/analysis/:menuId',
@@ -117,6 +120,14 @@ export const router = createBrowserRouter([
     element: (
       <Suspense fallback={<RouteFallback />}>
         <Auth />
+      </Suspense>
+    ),
+  },
+  {
+    path: '/elder',
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <ElderApp />
       </Suspense>
     ),
   },

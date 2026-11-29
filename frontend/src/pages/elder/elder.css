@@ -1,0 +1,47 @@
+/* 长辈版作用域 — 暖白纸面 + 墨色文字, 大字号高对比。
+ *
+ * 设计方向: 报纸财经版 + 存折的世界。只覆盖 .elder-root 子树的 design token,
+ * 专业版 (亮/暗主题) 完全不受影响; 图表画布不吃 CSS 变量, 走 useChartTheme(),
+ * 长辈版挂载期间强制 light 主题 (见 ElderApp), 图表调色板随之匹配。
+ *
+ * 色板依据 (对比度按白底计算):
+ *   - 墨色文字 30 10% 12% (~13:1), 次级 30 8% 30% (~8:1), 弱化 34 8% 50% (~4.6:1)
+ *   - accent 深青 200 80% 25% (~8.6:1) — 存折/报刊的青印色, 与涨跌红绿不混淆
+ *   - bull/bear 在亮底上比暗色主题加深一档, 保证大字号数字也够醒目
+ */
+.elder-root {
+  --base: 44 36% 95%;        /* 暖白纸面 */
+  --surface: 0 0% 100%;      /* 纯白卡片 */
+  --elevated: 44 25% 92%;    /* 暖灰凸起 */
+  --border: 42 18% 84%;      /* 暖色细边 */
+  --fg-primary: 30 10% 12%;  /* 墨 */
+  --fg-secondary: 30 8% 30%;
+  --fg-muted: 34 8% 50%;
+  --accent: 200 80% 25%;     /* 深青 — 选中/主操作 */
+  --bull: 4 78% 46%;         /* 红涨 (亮底加深) */
+  --bear: 152 74% 30%;       /* 绿跌 (亮底加深) */
+  --warning: 32 90% 42%;
+  --danger: 4 78% 46%;
+
+  color-scheme: light;
+  min-height: 100%;
+  background: hsl(var(--base));
+  color: hsl(var(--fg-primary));
+}
+
+/* 焦点可见性: 键盘/切换辅助均依赖明显的焦点环 */
+.elder-root :focus-visible {
+  outline: 3px solid hsl(var(--accent) / 0.55);
+  outline-offset: 2px;
+}
+
+/* 长辈版字号地板: 共享组件内部 (MarkdownRenderer 标题/图表提示文案) 用 text-xs/text-sm
+ * 固定小字号, 长辈版统一抬到 15/16px, 避免 AI 解读与提示文案低于可读下限 */
+.elder-root .text-xs {
+  font-size: 15px;
+  line-height: 22px;
+}
+.elder-root .text-sm {
+  font-size: 16px;
+  line-height: 24px;
+}

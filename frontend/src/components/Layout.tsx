@@ -46,6 +46,7 @@ import {
   PanelLeftOpen,
   Download,
   HardDriveDownload,
+  Type,
 } from 'lucide-react'
 import {
   IconDashboard,
@@ -1079,6 +1080,17 @@ export function Layout() {
 
         <div className={cn('border-t border-border py-3 shrink-0', railMode ? 'px-2 flex flex-col items-center gap-1' : 'px-2')}>
           <div className={railMode ? 'flex flex-col items-center gap-1' : 'flex items-center gap-1'}>
+            {/* 长辈版入口 — 独立全屏界面 (/elder), 与设置并排保持安静 */}
+            <button
+              type="button"
+              onClick={() => navigate('/elder')}
+              className="flex items-center justify-center rounded-btn p-2 text-foreground/80 transition-colors duration-150 ease-smooth hover:bg-elevated hover:text-foreground cursor-pointer"
+              title={railMode ? '长辈版' : '进入长辈版'}
+              aria-label="进入长辈版"
+            >
+              <Type className="h-4 w-4 shrink-0" />
+              {!railMode && <span className="ml-2 whitespace-nowrap text-sm">长辈版</span>}
+            </button>
             <ThemeToggle />
             <NavLink
               to="/settings"
