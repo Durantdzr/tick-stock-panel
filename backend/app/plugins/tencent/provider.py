@@ -58,6 +58,18 @@ _QT_ASK_PRICE0 = 19  # [19,21,23,25,27] 卖一~卖五价, [20,22,24,26,28] 卖�
 _QT_TIMESTAMP = 30  # yyyyMMddHHMMSS 北京墙钟
 
 
+def _to_naive_cn(dt: datetime | None) -> datetime | None:
+    """窗口时间归一为北京墙钟 naive (与 mkline 返回的 datetime 口径一致)。
+
+    调用方可能传 aware datetime (如 kline_sync 分时补拉按 CN_TZ 构造窗口,
+    供 timestamp 类数据源使用); naive 直接参与比较会 TypeError
+    (can't compare offset-naive and offset-aware datetimes)。
+    """
+    if dt is None:
+        return None
+    return dt.astimezone(CN_TZ).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
 def availability() -> tuple[bool, str]:
     """loader 启动自检: 探测一次公开接口连通性。不抛异常。"""
     try:
@@ -223,8 +235,8 @@ class TencentProvider:
         """
         if not symbols or asset_type != "stock" or freq != "1m":
             return pl.DataFrame()
-        end_dt = end_time or datetime.now()
-        start_dt = start_time or (end_dt - timedelta(days=2))
+        end_dt = _to_naive_cn(end_time) or datetime.now()
+        start_dt = _to_naive_cn(start_time) or (end_dt - timedelta(days=2))
 
         frames: list[pl.DataFrame] = []
         for i, symbol in enumerate(symbols):
