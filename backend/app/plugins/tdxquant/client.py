@@ -20,6 +20,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from app.data_providers.base import ProviderRequestError
+from app.services.call_deadline import call_with_deadline
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,12 @@ _RETRIES = 3
 _NONE_RETRIES = 2  # 空返回(可能是永久性坏代码)只补试一次
 _RETRY_SLEEP_S = 0.6
 _UNIVERSE_TTL_S = 12 * 3600.0
+
+# 单次原生调用守护 deadline: 原生 ctypes TCP 无超时入参, 重试只能吸收异常吸收
+# 不了挂死 —— 行情轮询线程/get_realtime 懒创建客户端都在这里阻塞过(2026-12-17
+# NAS 事故同类形态)。120s 覆盖全市场快照的正常耗时; 超时放弃等待按普通失败
+# 走既有重试路径, 泄漏的 daemon 线程不持有任何进程级锁。
+_NATIVE_CALL_DEADLINE_S = 120.0
 
 _DLL_BY_PLATFORM = {"win32": "TdxAiData.dll", "darwin": "libTdxAiData.dylib"}
 LIB_DLL_NAME = _DLL_BY_PLATFORM.get(sys.platform, "libTdxAiData.so")
@@ -168,8 +175,11 @@ class TdxQuantClient:
         """
         for _ in range(attempts):
             try:
-                rows = self._tqs.get_market_snapshot_batch(
-                    stock_list=["600519.SH"], field_list=["Now"]
+                rows = call_with_deadline(
+                    lambda: self._tqs.get_market_snapshot_batch(
+                        stock_list=["600519.SH"], field_list=["Now"]
+                    ),
+                    timeout_s=_NATIVE_CALL_DEADLINE_S,
                 )
                 if isinstance(rows, dict) and rows:
                     return
@@ -191,7 +201,10 @@ class TdxQuantClient:
         last: Exception = TdxQuantError(f"{method} 未知失败")
         for attempt in range(_RETRIES):
             try:
-                raw = getattr(self._native_cls.get_instance(), method)(*args)
+                raw = call_with_deadline(
+                    lambda: getattr(self._native_cls.get_instance(), method)(*args),
+                    timeout_s=_NATIVE_CALL_DEADLINE_S,
+                )
                 _raise_response_error(raw, getattr(self, "api_key", ""))
                 out = self._tqs._clean(raw)
                 if out is not None:
@@ -217,7 +230,10 @@ class TdxQuantClient:
             out: list[str] = []
             try:
                 for market in _MARKETS:
-                    lst = self._tqs.get_stock_list(market=market, list_type=0)
+                    lst = call_with_deadline(
+                        lambda market=market: self._tqs.get_stock_list(market=market, list_type=0),
+                        timeout_s=_NATIVE_CALL_DEADLINE_S,
+                    )
                     out.extend(code for code in (lst or []) if isinstance(code, str) and code)
             except Exception as exc:  # noqa: BLE001 — SDK 内部异常类型不可枚举
                 last = TdxQuantError(f"get_stock_list: {exc}")
@@ -240,8 +256,11 @@ class TdxQuantClient:
         last: TdxQuantError = TdxQuantError(f"snapshot_batch({len(codes)} 只): 未知失败")
         for _attempt in range(_RETRIES):
             try:
-                rows = self._tqs.get_market_snapshot_batch(
-                    stock_list=list(codes), field_list=list(SNAPSHOT_FIELDS)
+                rows = call_with_deadline(
+                    lambda: self._tqs.get_market_snapshot_batch(
+                        stock_list=list(codes), field_list=list(SNAPSHOT_FIELDS)
+                    ),
+                    timeout_s=_NATIVE_CALL_DEADLINE_S,
                 )
             except Exception as exc:  # noqa: BLE001 — SDK 内部异常类型不可枚举
                 last = TdxQuantError(f"snapshot_batch({len(codes)} 只): {exc}")
@@ -285,7 +304,10 @@ class TdxQuantClient:
         start = f"{start_d:%Y-%m-%d}" if start_d else ""
         end = f"{end_d:%Y-%m-%d}" if end_d else ""
         try:
-            out = self._tqs.get_divid_factors(code, start, end)
+            out = call_with_deadline(
+                lambda: self._tqs.get_divid_factors(code, start, end),
+                timeout_s=_NATIVE_CALL_DEADLINE_S,
+            )
         except Exception as exc:  # SDK 内部异常类型不可枚举
             raise TdxQuantError(f"get_divid_factors({code}): {exc}") from exc
         if isinstance(out, list):

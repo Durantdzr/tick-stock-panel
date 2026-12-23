@@ -15,6 +15,7 @@ import polars as pl
 
 from app.indicators.pipeline import compute_enriched
 from app.services import kline_sync, preferences
+from app.services.call_deadline import call_with_deadline
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
@@ -24,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 # exchanges.get_instruments 查询的交易所(沪深京)
 _EXCHANGES = ["SH", "SZ", "BJ"]
+
+# SDK 守护 deadline: 同步线程挂死的网络读不能占住重任务槽 (600s 批量/180s 交互)。
+_SDK_BATCH_DEADLINE_S = 600.0
+_SDK_INTERACTIVE_DEADLINE_S = 180.0
 
 
 def _quotes_to_index_instruments(resp) -> pl.DataFrame:
@@ -85,7 +90,10 @@ def _fetch_instruments_by_type(instrument_type: str, asset_type_label: str) -> p
     rows: list[dict] = []
     for ex in _EXCHANGES:
         try:
-            items = tf.exchanges.get_instruments(ex, instrument_type=instrument_type)
+            items = call_with_deadline(
+                lambda ex=ex: tf.exchanges.get_instruments(ex, instrument_type=instrument_type),
+                timeout_s=_SDK_INTERACTIVE_DEADLINE_S,
+            )
             for it in items or []:
                 item = it if isinstance(it, dict) else {}
                 symbol = item.get("symbol")
@@ -150,7 +158,8 @@ def sync_index_instruments(
                 {"universes": ["CN_Index"], "as_dataframe": False},
             ):
                 try:
-                    resp = tf.quotes.get_by_universes(**kwargs)
+                    resp = call_with_deadline(lambda kwargs=kwargs: tf.quotes.get_by_universes(**kwargs),
+                                              timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
                     if resp is not None and len(resp) > 0:
                         sup = _quotes_to_index_instruments(resp)
                         if not sup.is_empty():

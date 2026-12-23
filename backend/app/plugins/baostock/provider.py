@@ -53,6 +53,50 @@ _ADJ_INTERVAL_S = 0.05  # 单标的查询间隔(baostock 服务端宽松, 保守
 _FIN_INTERVAL_S = 0.05
 _FULL_HISTORY_START = "1990-01-01"  # 因子链必须从上市起点取, 首事件才有前驱
 
+# SDK socket 超时: baostock.util.socketutil 裸 socket.socket() 后 connect/recv
+# 全程无 settimeout, 挂死的网络读会永久阻塞 —— 且 SDK 全局单连接 + 本模块级
+# _lock 串行化, 一个挂死读会让所有 baostock 调用连坐排队(持有 heavy job 槽的
+# 线程也被卡死, 2026-12-17 NAS 事故)。SDK 不提供超时入参, 用 socketutil 的
+# socket 引用替换为自动 settimeout 的代理(见 _patch_baostock_socket_timeout)。
+_SOCKET_TIMEOUT_S = 60.0
+
+_bs_socket_patched = False
+
+
+def _patch_baostock_socket_timeout() -> None:
+    """给 baostock SDK 的裸 socket 加超时 (幂等, 失败仅告警不阻断)。
+
+    用代理模块对象替换 baostock.util.socketutil 的 `socket` 名字引用:
+    其内部 socket.socket(...) 拿到的是自动 settimeout 的子类, connect/recv
+    均有界; 超时抛 socket.timeout → 走既有会话重试 (_run_with_session_retry),
+    不再永久持有连接与模块级锁。只影响 socketutil 模块内的名字查找, 不动
+    全局 socket 模块。
+    """
+    global _bs_socket_patched
+    if _bs_socket_patched:
+        return
+    try:
+        import socket as _real_socket
+
+        import baostock.util.socketutil as _bs_socketutil
+
+        class _TimeoutSocket(_real_socket.socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.settimeout(_SOCKET_TIMEOUT_S)
+
+        class _SocketModuleProxy:
+            def __getattr__(self, name: str):
+                if name == "socket":
+                    return _TimeoutSocket
+                return getattr(_real_socket, name)
+
+        _bs_socketutil.socket = _SocketModuleProxy()  # type: ignore[assignment]
+        _bs_socket_patched = True
+        logger.info("baostock socket 超时补丁已生效 (timeout=%ss)", _SOCKET_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 — 补丁失败仅失去超时保护, 不阻断主流程
+        logger.warning("baostock socket 超时补丁失败(继续无超时运行): %s", e)
+
 # baostock 季度指标 → 项目 canonical 列名 (对齐 fuyao._METRICS_FIELD_MAP 既有命名)
 # 值为小数制, 原样透传
 _METRICS_FIELD_MAP: dict[str, dict[str, str]] = {
@@ -103,6 +147,7 @@ def availability() -> tuple[bool, str]:
         import baostock as bs
     except ImportError:
         return False, "缺少 baostock 依赖(后端默认依赖已含, 请 uv sync 后重启)"
+    _patch_baostock_socket_timeout()
     try:
         with _lock:
             lg = bs.login()
@@ -153,6 +198,7 @@ def _ensure_login() -> None:
     global _logged_in
     import baostock as bs
 
+    _patch_baostock_socket_timeout()
     if _logged_in:
         return
     lg = bs.login()

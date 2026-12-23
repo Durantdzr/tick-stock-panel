@@ -1497,6 +1497,22 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
+    # 看门狗: 主动回收卡死任务。reap_stale 原本只被 API 轮询端点调用 —— 没人
+    # 开着任务详情页时, 卡死任务永远不被回收(槽 A/B 不释放、行情暂停不退出,
+    # 2026-12-17 NAS 事故即此形态)。5 分钟一扫, 相对进度停滞阈值(1200/1800s)
+    # 粒度足够; reap → terminate 会同步释放两个槽并触发行情暂停恢复。
+    def _reap_stale_task():
+        from app.services.pipeline_jobs import job_store
+        job_store.reap_stale()
+
+    scheduler.add_job(
+        _reap_stale_task,
+        trigger=IntervalTrigger(minutes=5),
+        id="reap_stale_jobs",
+        misfire_grace_time=60,
+        replace_existing=True,
+    )
+
     # 盘前: 同步 instruments（时间由偏好决定）
     def _instruments_task(on_progress=None):
         emit = on_progress or _noop

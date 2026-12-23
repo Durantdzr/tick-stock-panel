@@ -37,9 +37,21 @@ import polars as pl
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import scan_daily_parquet
 from app.polars_guard import guarded_collect
+from app.services.call_deadline import call_with_deadline
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
+
+# 实时拉取守护 deadline: TickFlow SDK 最坏 ~127s(30s×3+退避), 180s 不误伤正常慢调用;
+# 自定义插件源代码不可控(可能卡死在无限阻塞读), 单独放宽到 300s —— 超时放弃后
+# 轮询循环照常进入下一轮, _fetch_lock 不被无限持有。
+_REALTIME_SDK_DEADLINE_S = 180.0
+_REALTIME_PLUGIN_DEADLINE_S = 300.0
+
+# 暂停看门狗上限: paused() 上下文的持有线程卡死时强制恢复取数的时长。
+# 合法管道(NAS 上含分钟K全市场)最长约 1-2h, 4h 是安全余量; 超时场景必然是
+# 持有线程已卡死在不可中断的网络读里, 没有活跃写者, 恢复取数无实质竞态。
+_PAUSE_MAX_HOLD_S = 4 * 3600.0
 
 # 告警来源 → 中文标签 (webhook 标题 / 系统通知标题共用)
 SOURCE_LABELS = {
@@ -264,7 +276,11 @@ class QuoteService:
         # 暂停态: 盘后管道/数据修正运行期间临时暂停取数, 防止与管道写同一批 parquet 竞态。
         # 与 _enabled 不同 — pause 不改 preferences、不 stop 线程, 仅让轮询循环跳过取数;
         # 进程重启后 _paused 归零, 从 preferences 恢复真实开关态, 无"假关闭"副作用。
+        # _paused_since 服务于暂停看门狗: 持有 paused() 上下文的任务线程若卡死
+        # (协作式终止无效的阻塞网络读), 上下文永不退出 → 行情永久停摆
+        # (2026-12-17 NAS 事故的行情停摆机制)。超过 _PAUSE_MAX_HOLD_S 强制恢复。
         self._paused = False
+        self._paused_since: float | None = None
         self._interval = self.DEFAULT_INTERVAL
         self._thread: threading.Thread | None = None
         self._repo = None          # 延迟注入, 避免循环导入
@@ -384,11 +400,13 @@ class QuoteService:
         管道结束调用 resume() 即恢复。线程级检查, 即时生效, 无 join 等待。
         """
         self._paused = True
+        self._paused_since = time.monotonic()
         logger.info("行情轮询已临时暂停 (管道/修正运行中)")
 
     def resume(self) -> None:
         """恢复暂停的行情轮询取数 (对应 pause)。"""
         self._paused = False
+        self._paused_since = None
         logger.info("行情轮询已恢复")
 
     def is_paused(self) -> bool:
@@ -665,12 +683,34 @@ class QuoteService:
     # 后台轮询
     # ================================================================
 
+    def _auto_resume_if_paused_too_long(self) -> None:
+        """暂停看门狗: paused() 持有线程卡死时行情会永久停摆, 超时强制恢复。
+
+        正常路径 resume() 由持有线程的 finally 调用; 卡死线程永远到不了
+        finally, 只能由轮询循环在本检查点兜底。getattr 兜底 __new__ 构造的
+        测试实例 (无 _paused_since 属性)。
+        """
+        if not self._paused:
+            return
+        since = getattr(self, "_paused_since", None)
+        if since is None:
+            return
+        held = time.monotonic() - since
+        if held < _PAUSE_MAX_HOLD_S:
+            return
+        logger.warning(
+            "行情轮询暂停已持续 %.1fh (超过上限 %.0fh), 疑似持有任务线程卡死, 强制恢复取数",
+            held / 3600.0, _PAUSE_MAX_HOLD_S / 3600.0,
+        )
+        self.resume()
+
     def _poll_loop(self) -> None:
         # 线程身份检查: stop() 清标志 → 释放锁 → join 前, 另一线程 start() 可能把
         # _running 置回 True, 老线程只看共享标志会永不退出 (join 超时 + 双轮询)。
         # _thread 指向新线程/None 时, 老循环在下一轮检查点自行退出。
         while self._running and self._enabled and self._thread is threading.current_thread():
             try:
+                self._auto_resume_if_paused_too_long()
                 # 管道/数据修正运行期间临时暂停取数, 防止与管道写同一批 parquet 竞态。
                 # 线程继续存活 + 分片 sleep, resume() 后即时恢复, 无需重启线程。
                 if not self._paused:
@@ -767,7 +807,10 @@ class QuoteService:
                     t0 = time.perf_counter()
                     now_ts = time.perf_counter()
                     provider = custom_sources.get_provider(provider_name)
-                    records = provider.get_realtime()
+                    records = call_with_deadline(
+                        lambda: provider.get_realtime(),
+                        timeout_s=_REALTIME_PLUGIN_DEADLINE_S,
+                    )
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。
@@ -784,7 +827,10 @@ class QuoteService:
                             | self._collect_monitor_index_symbols()
                         )
                         try:
-                            fetched_indices = fetch_indices(wanted)
+                            fetched_indices = call_with_deadline(
+                                lambda: fetch_indices(wanted),
+                                timeout_s=_REALTIME_PLUGIN_DEADLINE_S,
+                            )
                             if fetched_indices is None:
                                 replace_index_cache = False
                             else:
@@ -837,7 +883,13 @@ class QuoteService:
             if universes:
                 _u0 = time.perf_counter()
                 logger.info("拉取全市场行情 (universes=%s, SDK超时=30s×重试3)", universes)
-                resp.extend(tf.quotes.get_by_universes(universes=universes) or [])
+                resp.extend(
+                    call_with_deadline(
+                        lambda: tf.quotes.get_by_universes(universes=universes),
+                        timeout_s=_REALTIME_SDK_DEADLINE_S,
+                    )
+                    or []
+                )
                 logger.info("全市场行情拉取完成: %d 条 (%.2fs)", len(resp), time.perf_counter() - _u0)
             # 指数: 固定核心四只 + 偏离值基准指数 + 监控规则标的, 按码显式拉取
             from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
@@ -846,7 +898,13 @@ class QuoteService:
             )
             if _core_syms:
                 _i0 = time.perf_counter()
-                resp.extend(tf.quotes.get(symbols=_core_syms) or [])
+                resp.extend(
+                    call_with_deadline(
+                        lambda: tf.quotes.get(symbols=_core_syms),
+                        timeout_s=_REALTIME_SDK_DEADLINE_S,
+                    )
+                    or []
+                )
                 logger.info("核心指数行情拉取完成: %d 只 (%.2fs)", len(_core_syms), time.perf_counter() - _i0)
         except Exception as e:  # noqa: BLE001
             logger.warning("行情拉取失败 (%.2fs): %s", time.perf_counter() - t0, e)

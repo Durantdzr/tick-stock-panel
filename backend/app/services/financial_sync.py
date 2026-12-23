@@ -14,6 +14,7 @@ from typing import Any
 
 import polars as pl
 
+from app.services.call_deadline import call_with_deadline
 from app.services.fs_utils import atomic_write_parquet
 from app.tickflow.capabilities import Cap, CapabilitySet
 
@@ -111,7 +112,8 @@ def _fetch_table(
         chunk = symbols[i : i + _BATCH_SIZE]
         batch_num = i // _BATCH_SIZE + 1
         try:
-            data = api_method(chunk, latest=latest_only)
+            # 财务同步跑在 heavy job 线程: 挂死的网络读不能占住重任务槽
+            data = call_with_deadline(lambda chunk=chunk: api_method(chunk, latest=latest_only))
             # data 格式: { "600519.SH": [record, ...], ... }
             if isinstance(data, dict):
                 for sym, records in data.items():

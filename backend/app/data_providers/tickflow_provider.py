@@ -13,11 +13,17 @@ from app.data_providers.normalizer import (
     normalize_daily,
     normalize_instruments,
 )
+from app.services.call_deadline import call_with_deadline
 from app.tickflow.client import get_client
 
 logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
+
+# SDK 守护 deadline: 同步批量 600s (与 kline_sync 一致), 交互/轮询 180s (SDK 正常
+# 最坏 ~127s 不误伤) —— 真挂死的网络读不能冻结调用线程 (2026-12-17 NAS 事故)。
+_SDK_BATCH_DEADLINE_S = 600.0
+_SDK_INTERACTIVE_DEADLINE_S = 180.0
 
 
 class TickFlowProvider:
@@ -39,7 +45,10 @@ class TickFlowProvider:
         rows: list[dict] = []
         for ex in _EXCHANGES:
             try:
-                items = tf.exchanges.get_instruments(ex, instrument_type=instrument_type)
+                items = call_with_deadline(
+                    lambda ex=ex: tf.exchanges.get_instruments(ex, instrument_type=instrument_type),
+                    timeout_s=_SDK_INTERACTIVE_DEADLINE_S,
+                )
                 rows.extend([it for it in (items or []) if isinstance(it, dict)])
             except Exception as e:  # noqa: BLE001
                 logger.warning("TickFlow instruments %s/%s failed: %s", ex, instrument_type, e)
@@ -75,7 +84,8 @@ class TickFlowProvider:
                 _compact_klines_to_df,
                 _timestamp_to_beijing_datetime,
             )
-        raw = tf.klines.batch(symbols, **kwargs)
+        raw = call_with_deadline(lambda: tf.klines.batch(symbols, **kwargs),
+                                 timeout_s=_SDK_BATCH_DEADLINE_S)
         # False 直转: 列数组→polars (无 pandas 中转), 加北京墙钟 datetime 列
         # (normalize_daily 映射为 date); 保留 timestamp 原列 — normalize_daily
         # 会把它改名为 quote_ts (盘后校验/量比折算用), 不能像 kline_sync 路径那样丢弃。
@@ -102,7 +112,8 @@ class TickFlowProvider:
                 kwargs["start_time"] = _datetime_to_ms(start_time)
             if end_time:
                 kwargs["end_time"] = _datetime_to_ms(end_time)
-        raw = tf.klines.ex_factors(symbols, **kwargs)
+        raw = call_with_deadline(lambda: tf.klines.ex_factors(symbols, **kwargs),
+                                 timeout_s=_SDK_BATCH_DEADLINE_S)
         return normalize_adj_factors(raw, source=self.name)
 
     def get_minute(
@@ -126,9 +137,11 @@ class TickFlowProvider:
         if universes and symbols:
             raise ValueError("TickFlow realtime accepts either universes or symbols, not both")
         if universes:
-            resp = tf.quotes.get_by_universes(universes=universes)
+            resp = call_with_deadline(lambda: tf.quotes.get_by_universes(universes=universes),
+                                      timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
         elif symbols:
-            resp = tf.quotes.get(symbols=symbols)
+            resp = call_with_deadline(lambda: tf.quotes.get(symbols=symbols),
+                                      timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
         else:
             return pl.DataFrame()
         return pl.DataFrame(resp or [])
@@ -136,5 +149,6 @@ class TickFlowProvider:
     def get_depth_batch(self, symbols: list[str]) -> dict[str, dict]:
         if not symbols:
             return {}
-        data = get_client().depth.batch(symbols)
+        data = call_with_deadline(lambda: get_client().depth.batch(symbols),
+                                  timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
         return data if isinstance(data, dict) else {}

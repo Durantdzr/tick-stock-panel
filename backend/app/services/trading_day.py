@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, time as dt_time
 
 from app.market_time import CN_TZ, cn_now
+from app.services.call_deadline import call_with_deadline
 
 # tickflow 戳探针的开盘缓冲窗: 此时刻之前戳仍是上一交易日属正常 (集合竞价),
 # 不据此判休市。周一实测竞价戳翻新时机后可收紧。仅上午首个窗口需要。
@@ -38,6 +39,9 @@ _STALE_BUFFER_UNTIL = dt_time(9, 40)
 # 一篮流动性票: 探 max(timestamp), 任一戳为今日即交易日 (OR 语义)。
 # 大盘蓝筹同日全部停牌 = 市场性事件, 与休市同处理无碍。
 _BASKET = ("000001.SZ", "600519.SH", "600036.SH", "601318.SH", "000651.SZ")
+
+# 探针守护 deadline: 探针在行情轮询线程内执行, 挂死的网络读不能冻结轮询。
+_PROBE_DEADLINE_S = 60.0
 
 _TTL_TRADING_S = 3600.0   # 交易日结论每小时复探 (跨日天然失效)
 _TTL_HOLIDAY_S = 1800.0   # 休市结论 30 分钟复探, 误判自愈上限
@@ -87,7 +91,12 @@ def _probe_tickflow(now: datetime) -> bool | None:
     try:
         from app.tickflow.client import get_client
 
-        rows = get_client().quotes.get(symbols=list(_BASKET)) or []
+        # 探针在行情轮询线程内执行: 挂死的网络读不能冻结轮询 (60s 覆盖 SDK
+        # 正常耗时; 超时按探针失败 → None 处理, 下轮重试)。
+        rows = call_with_deadline(
+            lambda: get_client().quotes.get(symbols=list(_BASKET)),
+            timeout_s=_PROBE_DEADLINE_S,
+        ) or []
         stamps = [r.get("timestamp") for r in rows if isinstance(r, dict)]
         valid = [int(t) for t in stamps if isinstance(t, (int, float)) and t]
         if not valid:

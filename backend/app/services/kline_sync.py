@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import shutil
-import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -24,6 +23,7 @@ from app.data_providers.base import AssetType, ProviderRequestError
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import minute_adjust, preferences
+from app.services.call_deadline import DeadlineExceededError, call_with_deadline
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
@@ -54,36 +54,25 @@ def _log_cap_unavailable(cap_id: str, action: str) -> None:
 # 不可中断的网络读里时调用永不返回 → 持有独占槽的重任务线程被连坐卡死,
 # 后续所有重任务无限排队(「分钟K同步卡死空转」的持有侧根因)。
 # 正常单批(限速+重试)远低于该值; 超时按分块失败处理, 心跳与协作取消照常推进。
+# 实现已抽为公共原语 app/services/call_deadline.py (quote_service /
+# trading_day / 插件等同享), 此处保留 SDK 专用名字重导出。
 _SDK_CALL_DEADLINE_S = 600.0
 
+# 轮询/API 交互路径用较短 deadline: SDK 正常最坏 ~127s, 180s 不误伤且
+# 不会让行情轮询/API 请求线程在挂死读上停太久 (批量同步路径仍用 600s)。
+_SDK_INTERACTIVE_DEADLINE_S = 180.0
 
-class SDKCallTimeoutError(TimeoutError):
+
+class SDKCallTimeoutError(DeadlineExceededError):
     """单次 SDK 批量调用超过守护 deadline 仍未返回(调用线程已放弃等待)。"""
 
 
 def _sdk_call_with_deadline(fn: Callable[[], Any], *, timeout_s: float = _SDK_CALL_DEADLINE_S) -> Any:
-    """在 daemon 线程执行一次 SDK 调用, join 超时即放弃并抛 SDKCallTimeoutError。
-
-    放弃后调用方按既有分块失败路径继续(记 warning / 标记本批失败), 协作式
-    取消在下一分块边界生效, 重任务槽得以释放。被放弃的线程为 daemon:
-    不阻塞进程退出, 迟到的结果被丢弃。
-    """
-    outcome: dict[str, Any] = {}
-
-    def _worker() -> None:
-        try:
-            outcome["result"] = fn()
-        except BaseException as e:  # noqa: BLE001 — 原样转交调用方
-            outcome["error"] = e
-
-    t = threading.Thread(target=_worker, daemon=True, name="sdk-call-deadline")
-    t.start()
-    t.join(timeout_s)
-    if t.is_alive():
-        raise SDKCallTimeoutError(f"SDK 调用超过 {timeout_s:.0f}s 未返回, 已放弃等待")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome.get("result")
+    """在 daemon 线程执行一次 SDK 调用, join 超时即放弃并抛 SDKCallTimeoutError。"""
+    try:
+        return call_with_deadline(fn, timeout_s=timeout_s)
+    except DeadlineExceededError as e:
+        raise SDKCallTimeoutError(str(e)) from e
 
 
 def _atomic_write_parquet(df: pl.DataFrame, out) -> None:
@@ -533,7 +522,8 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
 
     tf = get_client()
     try:
-        resp = tf.quotes.get_by_universes(universes=["CN_Equity_A"])
+        resp = _sdk_call_with_deadline(
+            lambda: tf.quotes.get_by_universes(universes=["CN_Equity_A"]))
     except Exception as e:
         logger.warning("get_by_universes failed: %s", e)
         return 0
@@ -1353,16 +1343,20 @@ def fetch_intraday_monitor_batch(
     try:
         if source == "intraday_batch":
             limits = capset.limits(Cap.INTRADAY_BATCH) if capset else None
-            raw = tf.klines.intraday_batch(
+            raw = _sdk_call_with_deadline(lambda: tf.klines.intraday_batch(
                 symbols, count=300, as_dataframe=False, show_progress=False,
                 batch_size=limits.batch if limits and limits.batch else 100,
-            )
+            ), timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
             df = _normalize_minute(_compact_klines_to_df(raw))
         elif source == "intraday_single":
-            raw = tf.klines.intraday(symbols[0], count=300, as_dataframe=False)
+            raw = _sdk_call_with_deadline(
+                lambda: tf.klines.intraday(symbols[0], count=300, as_dataframe=False),
+                timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
             df = _normalize_minute(_compact_klines_to_df(raw, default_symbol=symbols[0]))
         elif source == "minute_single":
-            raw = tf.klines.get(symbols[0], period="1m", count=300, as_dataframe=False)
+            raw = _sdk_call_with_deadline(
+                lambda: tf.klines.get(symbols[0], period="1m", count=300, as_dataframe=False),
+                timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
             df = _normalize_minute(_compact_klines_to_df(raw, default_symbol=symbols[0]))
         else:
             df = pl.DataFrame()
@@ -1411,10 +1405,10 @@ def fetch_intraday_full_market_burst(
         # 单块独立容错: 异常作为返回值上交而不是抛出, 避免一个块把整轮
         # 已成功的数据一起拖垮 (pool.map 迭代中抛异常会废弃全部已收 frames)
         try:
-            raw = tf.klines.intraday_batch(
+            raw = _sdk_call_with_deadline(lambda: tf.klines.intraday_batch(
                 chunk, count=count, as_dataframe=False, show_progress=False,
                 batch_size=len(chunk),
-            )
+            ))
             seg = _normalize_minute(_compact_klines_to_df(raw))
             return ([seg] if not seg.is_empty() else [], None)
         except Exception as e:
@@ -1474,7 +1468,9 @@ def fetch_intraday_universe_increment(
     """
     tf = get_client()
     try:
-        raw = tf.klines.intraday_universe(universe, count=count, as_dataframe=False)
+        raw = _sdk_call_with_deadline(
+            lambda: tf.klines.intraday_universe(universe, count=count, as_dataframe=False),
+            timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
     except Exception as e:
         logger.warning("intraday universe fetch failed (%s): %s", universe, e)
         return (pl.DataFrame(), 0)
@@ -1611,14 +1607,14 @@ def fetch_minute_single(
 
     tf = get_client()
     try:
-        raw = tf.klines.batch(
+        raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
             [symbol], period="1m",
             start_time=_datetime_to_ms(start_time),
             end_time=_datetime_to_ms(end_time),
             count=10000,
             adjust="none" if raw_basis else "forward",
             as_dataframe=False, show_progress=False,
-        )
+        ), timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
     except Exception as e:
         logger.warning("fetch_minute_single(%s, %s) failed: %s", symbol, trade_date, e)
         return pl.DataFrame()
@@ -1634,7 +1630,9 @@ def fetch_adj_factor_single(symbol: str) -> pl.DataFrame:
     """
     tf = get_client()
     try:
-        raw = tf.klines.ex_factors([symbol], as_dataframe=False, show_progress=False)
+        raw = _sdk_call_with_deadline(
+            lambda: tf.klines.ex_factors([symbol], as_dataframe=False, show_progress=False),
+            timeout_s=_SDK_INTERACTIVE_DEADLINE_S)
     except Exception as e:  # noqa: BLE001
         logger.warning("fetch_adj_factor_single(%s) failed: %s", symbol, e)
         return pl.DataFrame()

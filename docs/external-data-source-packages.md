@@ -62,6 +62,8 @@ requires: []                   # 现有宿主发行包版本约束，例如 'htt
 
 可选 `test_dataset(dataset, symbols)` 沿用现有接口，返回 `{provider, dataset, rows, columns, preview, error?}`。实现有界样本请求、超时、分页上限；不要因试拉触发全历史同步。
 
+**网络调用必须有界（硬性要求）**：插件所有网络读取必须设置超时（httpx 客户端传 `timeout=`，原生 SDK 用其超时入参）。无限阻塞的 socket 读会卡死调用线程——持有重任务执行槽或行情轮询的线程被连坐后，所有数据同步与实时行情停摆，只能重启进程恢复（2026-12-17 NAS 事故）。平台侧护栏：实时轮询等关键路径对 provider 调用套 300s 守护 deadline（`app/services/call_deadline.py`），超时后放弃等待、任务按失败分块继续，但泄漏的读取线程若持有进程级锁（如 baostock 全局连接锁）仍会放大故障——传输层超时是唯一可靠防线。
+
 ## 运行环境边界
 
 首版支持源码包（Python、YAML、JSON、文本/Markdown、CSV），上限 20 MiB 压缩包、80 MiB 解压总量、1000 条目。拒绝路径穿越、符号链接、重复/大小写冲突条目、Windows 保留路径以及原生库、wheel、可执行文件。

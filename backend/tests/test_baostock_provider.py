@@ -243,3 +243,37 @@ def test_financial_metrics_relogin_on_network_error(monkeypatch):
     assert not df.is_empty(), "网络错误重试后应拿到数据"
     assert len(login_calls) >= 1, "网络接收错误必须重登"
     assert profit_calls.count(profit_calls[0]) == 2
+
+
+# ================================================================
+# socket 超时补丁 (2026-12-17 NAS 事故: 裸 socket 挂死 + 全局锁连坐)
+# ================================================================
+
+def test_socket_patch_makes_new_sockets_bounded():
+    """补丁后 socketutil 创建的 socket 自动带超时 (connect/recv 均有界)。
+
+    baostock SDK 无超时入参, provider 以代理模块对象替换其 socket 引用;
+    断言创建出的 socket gettimeout() 等于配置值。
+    """
+    import socket as real_socket
+
+    import baostock.util.socketutil as su
+
+    bs._patch_baostock_socket_timeout()
+    assert bs._bs_socket_patched is True
+
+    s = su.socket.socket(real_socket.AF_INET, real_socket.SOCK_STREAM)
+    try:
+        assert s.gettimeout() == bs._SOCKET_TIMEOUT_S
+    finally:
+        s.close()
+
+    # 代理透传其余属性 (AF_INET/SOCK_STREAM 等常量)
+    assert su.socket.AF_INET == real_socket.AF_INET
+    assert su.socket.SOCK_STREAM == real_socket.SOCK_STREAM
+
+
+def test_socket_patch_is_idempotent():
+    bs._patch_baostock_socket_timeout()
+    bs._patch_baostock_socket_timeout()  # 重复调用不抛不重复包装
+    assert bs._bs_socket_patched is True

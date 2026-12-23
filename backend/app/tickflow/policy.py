@@ -20,12 +20,17 @@ import yaml
 
 from app.config import settings
 from app import secrets_store
+from app.services.call_deadline import call_with_deadline
 
 from .capabilities import Cap, CapabilityLimits, CapabilitySet
 
 logger = logging.getLogger(__name__)
 
 _CAPSET_CACHE_FILE = "capabilities.json"
+
+# 单个能力探测的守护 deadline: 探测在启动 lifespan / 每小时 reprobe 槽内执行,
+# 挂死的网络读不能永久占住它们 (超时按瞬时失败归类, 保留旧付费档降级保护)。
+_PROBE_CALL_DEADLINE_S = 180.0
 
 # 缓存 schema 版本。capabilities 模型有结构性变更时 bump(如新增/拆分 Cap),
 # 旧缓存(无此字段或版本更低)会被判定过期,触发重新探测。
@@ -137,7 +142,10 @@ def _probe_real(tiers: dict) -> tuple[CapabilitySet, list[str], set[Cap]]:
         _t0 = time.perf_counter()
         logger.info("能力探测开始: %s", cap.value)
         try:
-            _call_with_retry(fn)
+            # 探测跑在启动 lifespan / 每小时 reprobe 调度槽里: 挂死的网络读不能
+            # 永久占住启动流程或 reprobe 任务槽。180s 覆盖 SDK 30s×3+退避的最坏耗时。
+            call_with_deadline(lambda: _call_with_retry(fn),
+                               timeout_s=_PROBE_CALL_DEADLINE_S)
             available[cap] = CapabilityLimits(
                 rpm=default_limits.get("rpm"),
                 batch=default_limits.get("batch"),

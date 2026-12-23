@@ -840,3 +840,65 @@ def test_close_resets_client():
     p = _provider(fake)
     p.close()
     assert p._client is None
+
+
+# ---------------------------------------------------------------- 原生调用守护 deadline
+
+def test_raw_hanging_native_call_bounded_by_deadline(monkeypatch):
+    """挂死的原生 ctypes 调用被 deadline 放弃, 重试耗尽后以 TdxQuantError 收场。
+
+    原生 TCP 无超时入参, 重试只能吸收异常吸收不了挂死 (2026-12-17 NAS 事故
+    同类形态)。缩短 deadline 常量断言: 总耗时 ≈ 3×deadline+退避, 有界。
+    """
+    import time as _time
+
+    monkeypatch.setattr(tc, "_NATIVE_CALL_DEADLINE_S", 0.1)
+    monkeypatch.setattr(tc, "_RETRY_SLEEP_S", 0.0)
+
+    c = tc.TdxQuantClient.__new__(tc.TdxQuantClient)
+    c.api_key = "k"
+
+    class _HangingNative:
+        def get_his_dats(self, *args, **kwargs):
+            _time.sleep(3)  # 远超 0.1s deadline
+
+    class _NativeCls:
+        @staticmethod
+        def get_instance():
+            return _HangingNative()
+
+    class _FakeTqs:
+        def _clean(self, raw):
+            return raw
+
+    c._native_cls = _NativeCls()
+    c._tqs = _FakeTqs()
+
+    t0 = _time.monotonic()
+    with pytest.raises(tc.TdxQuantError):
+        c._raw("get_his_dats", "600519.SH", "", "2026-01-01 00:00:00", "1d", "none", 10)
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 2.0, f"挂死调用应被 deadline 有界放弃, 实测 {elapsed:.1f}s"
+
+
+def test_native_call_deadline_error_propagates_auth_errors():
+    """worker 内抛出的异常原样转交 (TdxQuantAuthError 不被 deadline 包装吞掉)。"""
+    from app.plugins.tdxquant.client import TdxQuantAuthError
+
+    c = tc.TdxQuantClient.__new__(tc.TdxQuantClient)
+    c.api_key = "k"
+
+    class _AuthFailNative:
+        def get_his_dats(self, *args, **kwargs):
+            raise TdxQuantAuthError("auth failed")
+
+    class _NativeCls:
+        @staticmethod
+        def get_instance():
+            return _AuthFailNative()
+
+    c._native_cls = _NativeCls()
+    c._tqs = SimpleNamespace(_clean=lambda raw: raw)
+
+    with pytest.raises(TdxQuantAuthError):
+        c._raw("get_his_dats", "600519.SH", "", "2026-01-01 00:00:00", "1d", "none", 10)

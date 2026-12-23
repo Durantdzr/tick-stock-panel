@@ -13,6 +13,7 @@ from pathlib import Path
 
 import polars as pl
 
+from app.services.call_deadline import call_with_deadline
 from app.services.fs_utils import atomic_write_parquet
 from app.tickflow.client import get_client
 
@@ -84,7 +85,10 @@ def sync_instruments(data_dir: Path) -> int:
         all_rows = []
         for ex in _EXCHANGES:
             try:
-                items = tf.exchanges.get_instruments(ex, instrument_type="stock")
+                # instruments 同步跑在 heavy job 线程: 挂死的网络读不能占住重任务槽
+                items = call_with_deadline(
+                    lambda ex=ex: tf.exchanges.get_instruments(ex, instrument_type="stock"),
+                    timeout_s=180.0)
                 if items:
                     all_rows.extend(_flatten_instruments(items))
                     logger.info("instruments %s: %d stocks", ex, len(items))

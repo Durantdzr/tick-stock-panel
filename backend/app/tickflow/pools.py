@@ -15,9 +15,15 @@ from typing import Literal
 import polars as pl
 
 from app.config import settings
+from app.services.call_deadline import call_with_deadline
 from app.tickflow.client import get_client
 
 logger = logging.getLogger(__name__)
+
+# SDK 守护 deadline: 池拉取跑在启动/reprobe 等调度上下文, 挂死的网络读不能
+# 永久占住调用线程。轻量 list 60s, 成份拉取 180s (SDK 最坏 ~127s 不误伤)。
+_POOL_LIST_DEADLINE_S = 60.0
+_POOL_FETCH_DEADLINE_S = 180.0
 
 PoolId = Literal["CSI300", "CSI500", "SSE50", "CN_Equity_A", "CN_Index", "watchlist"]
 
@@ -35,7 +41,8 @@ def _find_universe_id(hints: list[str]) -> str | None:
     """从 universes.list() 里按 name/id 子串匹配找一个 universe id。"""
     try:
         tf = get_client()
-        unis = tf.universes.list()
+        unis = call_with_deadline(lambda: tf.universes.list(),
+                                  timeout_s=_POOL_LIST_DEADLINE_S)
     except Exception as e:  # noqa: BLE001
         logger.warning("universes.list failed: %s", e)
         return None
@@ -85,7 +92,8 @@ def _fetch_pool(pool_id: PoolId) -> list[str]:
             logger.warning("无法在 TickFlow universes 列表里匹配到 %s", pool_id)
             return []
         try:
-            df = tf.quotes.get_by_universes([uid], as_dataframe=True)
+            df = call_with_deadline(lambda: tf.quotes.get_by_universes([uid], as_dataframe=True),
+                                    timeout_s=_POOL_FETCH_DEADLINE_S)
             if df is not None and len(df) > 0 and "symbol" in df.columns:
                 return df["symbol"].astype(str).tolist()
         except Exception as e:  # noqa: BLE001
@@ -96,7 +104,8 @@ def _fetch_pool(pool_id: PoolId) -> list[str]:
         uid = _find_universe_id(["CN_Equity_A", "沪深京A股", "全A"])
         if uid:
             try:
-                df = tf.quotes.get_by_universes([uid], as_dataframe=True)
+                df = call_with_deadline(lambda: tf.quotes.get_by_universes([uid], as_dataframe=True),
+                                        timeout_s=_POOL_FETCH_DEADLINE_S)
                 if df is not None and len(df) > 0 and "symbol" in df.columns:
                     return sorted(set(df["symbol"].astype(str).tolist()))
             except Exception as e:  # noqa: BLE001
@@ -104,7 +113,8 @@ def _fetch_pool(pool_id: PoolId) -> list[str]:
 
         # fallback: 聚合申万一级行业 (覆盖度较低, 缺北交所/新股)
         try:
-            unis = tf.universes.list()
+            unis = call_with_deadline(lambda: tf.universes.list(),
+                                      timeout_s=_POOL_LIST_DEADLINE_S)
         except Exception as e:  # noqa: BLE001
             logger.warning("universes.list failed: %s", e)
             unis = []
@@ -116,7 +126,8 @@ def _fetch_pool(pool_id: PoolId) -> list[str]:
                 sw1_ids.append(uid)
         if sw1_ids:
             try:
-                df = tf.quotes.get_by_universes(sw1_ids, as_dataframe=True)
+                df = call_with_deadline(lambda: tf.quotes.get_by_universes(sw1_ids, as_dataframe=True),
+                                        timeout_s=_POOL_FETCH_DEADLINE_S)
                 if df is not None and "symbol" in df.columns:
                     return sorted(set(df["symbol"].astype(str).tolist()))
             except Exception as e:  # noqa: BLE001
@@ -126,7 +137,8 @@ def _fetch_pool(pool_id: PoolId) -> list[str]:
         uid = _find_universe_id(["CN_Index", "沪深指数", "指数"])
         ids = [uid] if uid else ["CN_Index"]
         try:
-            df = tf.quotes.get_by_universes(ids, as_dataframe=True)
+            df = call_with_deadline(lambda: tf.quotes.get_by_universes(ids, as_dataframe=True),
+                                    timeout_s=_POOL_FETCH_DEADLINE_S)
             if df is not None and len(df) > 0 and "symbol" in df.columns:
                 return sorted(set(df["symbol"].astype(str).tolist()))
         except Exception as e:  # noqa: BLE001
