@@ -205,7 +205,13 @@ def sync_us_instruments(repo) -> int:
         )
         from app.data_providers import custom as custom_sources
 
-        fallback = custom_sources.get_provider("eastmoney_us")
+        # get_provider 对未注册源抛 ValueError (不是返回 None): eastmoney_us
+        # 启动探测失败未注册时(东财对 NAS 出口 IP 间歇拒连), 维表刷新应跳过
+        # 保留存量, 而不是让整次同步失败 —— 日K/enriched 仍由所选源完成。
+        try:
+            fallback = custom_sources.get_provider("eastmoney_us")
+        except ValueError:
+            fallback = None
         if fallback is None:
             logger.warning("eastmoney_us 不可用, 跳过维表刷新 (保留存量)")
             return repo.get_us_instruments().height

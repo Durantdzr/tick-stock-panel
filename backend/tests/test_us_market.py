@@ -699,3 +699,27 @@ def test_us_sync_instruments_empty_page_retries_then_completes(tmp_path, monkeyp
     assert count == 200, "恢复后全量落盘 (非部分)"
     assert repo.get_us_instruments().height == 200
 
+
+
+def test_sync_us_instruments_fallback_unregistered_eastmoney_us(tmp_path, monkeypatch):
+    """yahoo_us 等无维表分页源 + eastmoney_us 未注册 → 跳过维表刷新, 不炸整次同步。
+
+    get_provider 对未注册源抛 ValueError (不是返回 None); 修复前裸调用让
+    eastmoney_us 探测失败时的每次美股同步都在 init 阶段失败 (2026-12-23 NAS)。
+    """
+    repo = KlineRepository(DataStore(tmp_path))
+
+    class _YahooLikeProvider:
+        name = "yahoo_us"  # 无 fetch_instruments_page 属性 → 走回退分支
+
+    monkeypatch.setattr(us_sync, "_us_provider", lambda: _YahooLikeProvider())
+
+    from app.data_providers import custom as custom_sources
+
+    def _raise_like_loader(name):
+        raise ValueError(f"Custom data source not found or invalid: {name}")
+
+    monkeypatch.setattr(custom_sources, "get_provider", _raise_like_loader)
+
+    count = us_sync.sync_us_instruments(repo)  # 修复前此处抛 ValueError
+    assert count == 0, "eastmoney_us 不可用 → 跳过维表刷新 (空存量返回 0)"
